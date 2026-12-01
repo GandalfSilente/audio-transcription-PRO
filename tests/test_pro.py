@@ -19,7 +19,7 @@ class ProTests(unittest.TestCase):
     ) -> None:
         manager = pro.LocalModelManager()
         backend = pro.LocalBackend("lmstudio", "qwen7b", "LM Studio — Qwen 7B")
-        run_lms.side_effect = ["LM Studio is not running", "", "", ""]
+        run_lms.side_effect = ["LM Studio is not running", "", "", "", ""]
         with patch.object(manager, "_backend_is_loaded", side_effect=[False, True]):
             manager.load_backend(backend)
         self.assertEqual(
@@ -28,9 +28,51 @@ class ProTests(unittest.TestCase):
                 ("daemon", "status"),
                 ("daemon", "up"),
                 ("server", "start"),
-                ("load", "qwen7b", "--yes"),
+                ("unload", "--all"),
+                ("load", "qwen7b", "--yes", "--context-length", "4096", "--gpu", "max"),
             ],
         )
+
+    @patch("pro._run_lms")
+    @patch("pro._lmstudio_server_available", return_value=True)
+    def test_load_retries_with_lower_gpu_on_kv_cache_oom(
+        self, _server, run_lms
+    ) -> None:
+        manager = pro.LocalModelManager()
+        backend = pro.LocalBackend("lmstudio", "qwen7b", "LM Studio — Qwen 7B")
+        run_lms.side_effect = [
+            "",
+            pro.ModelUnavailable("failed to allocate buffer for kv cache"),
+            "",
+        ]
+        with patch.object(manager, "_backend_is_loaded", side_effect=[False, True]):
+            manager.load_backend(backend)
+        self.assertEqual(
+            [call.args for call in run_lms.call_args_list],
+            [
+                ("unload", "--all"),
+                ("load", "qwen7b", "--yes", "--context-length", "4096", "--gpu", "max"),
+                ("load", "qwen7b", "--yes", "--context-length", "4096", "--gpu", "0.5"),
+            ],
+        )
+
+    def test_same_model_key_matches_publisher_and_slot_suffix(self) -> None:
+        self.assertTrue(
+            pro.LocalModelManager._same_model_key(
+                "unsloth/qwen3-4b-instruct-2507:2", "qwen3-4b-instruct-2507"
+            )
+        )
+
+    @patch("pro._find_lms", return_value="/usr/local/bin/lms")
+    @patch("pro.subprocess.run")
+    def test_lmstudio_disk_models_parses_prefixed_stdout(self, run_mock, _find) -> None:
+        run_mock.return_value.returncode = 0
+        run_mock.return_value.stdout = (
+            "Starting local model service...\n"
+            '[{"type":"llm","modelKey":"qwen7b","sizeBytes":10}]\n'
+        )
+        models = pro._lmstudio_disk_models()
+        self.assertEqual([m["modelKey"] for m in models], ["qwen7b"])
 
     @patch("pro._lmstudio_disk_models")
     def test_discovery_lists_all_chat_models_and_excludes_embeddings(

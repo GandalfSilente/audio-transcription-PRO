@@ -731,7 +731,7 @@ class TranscriptionWorker:
                     try:
                         import pro
 
-                        pro.release_local_model()
+                        pro.unload_local_model()
                     except Exception:
                         pass
                 cached_model, cached_model_name, cached_device = self._process_job(

@@ -45,8 +45,23 @@ def _read_json(url: str, timeout: float = 3.0) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _lmstudio_disk_models() -> list[dict]:
+def _find_lms() -> str | None:
     executable = shutil.which("lms")
+    if executable:
+        return executable
+    for candidate in (
+        Path.home() / ".lmstudio" / "bin" / "lms",
+        Path.home() / ".cache" / "lm-studio" / "bin" / "lms",
+        Path("/usr/local/bin/lms"),
+        Path("/opt/lm-studio/lms"),
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _lmstudio_disk_models() -> list[dict]:
+    executable = _find_lms()
     if not executable:
         return []
     try:
@@ -54,10 +69,17 @@ def _lmstudio_disk_models() -> list[dict]:
             [executable, "ls", "--json"],
             capture_output=True,
             text=True,
-            timeout=8,
+            timeout=30,
             check=False,
         )
-        models = json.loads(result.stdout) if result.returncode == 0 else []
+        raw = result.stdout
+        start = raw.find("[")
+        end = raw.rfind("]")
+        models = (
+            json.loads(raw[start : end + 1])
+            if result.returncode == 0 and start != -1 and end > start
+            else []
+        )
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
         return []
     if not isinstance(models, list):
@@ -70,7 +92,7 @@ def _lmstudio_disk_models() -> list[dict]:
 
 
 def _run_lms(*args: str, timeout: int) -> str:
-    executable = shutil.which("lms")
+    executable = _find_lms()
     if not executable:
         raise ModelUnavailable(
             "LM Studio CLI `lms` non trovato. Abilita il comando CLI nelle "
@@ -265,6 +287,13 @@ class LocalModelManager:
             if data is None:
                 raise ModelUnavailable("Il server locale di Ollama non è disponibile.")
 
+    @staticmethod
+    def _same_model_key(a: str, b: str) -> bool:
+        if a == b:
+            return True
+        norm = lambda k: k.split("/")[-1].split(":")[0].lower()
+        return bool(a and b and norm(a) == norm(b))
+
     def _backend_is_loaded(self, backend: LocalBackend) -> bool | None:
         if backend.provider == "lmstudio":
             data = _read_json(f"{LM_STUDIO_URL}/api/v0/models", timeout=2)
@@ -273,7 +302,7 @@ class LocalModelManager:
             models = data.get("data", []) if data else []
             return any(
                 isinstance(model, dict)
-                and _model_key(model) == backend.model
+                and self._same_model_key(_model_key(model), backend.model)
                 and model.get("state") == "loaded"
                 for model in models
             )
@@ -304,7 +333,38 @@ class LocalModelManager:
                 if not self._backend_is_loaded(backend):
                     if progress:
                         progress(f"Caricamento {backend.label}...")
-                    _run_lms("load", backend.model, "--yes", timeout=600)
+                    try:
+                        _run_lms("unload", "--all", timeout=30)
+                    except ModelUnavailable:
+                        pass
+                    vram_markers = (
+                        "kv cache",
+                        "compute pp buffers",
+                        "failed to allocate",
+                        "out of memory",
+                        "cuda",
+                    )
+                    last_error: ModelUnavailable | None = None
+                    for gpu_opt in ("max", "0.5", "off"):
+                        try:
+                            _run_lms(
+                                "load",
+                                backend.model,
+                                "--yes",
+                                "--context-length",
+                                "4096",
+                                "--gpu",
+                                gpu_opt,
+                                timeout=600,
+                            )
+                            last_error = None
+                            break
+                        except ModelUnavailable as exc:
+                            if not any(m in str(exc).lower() for m in vram_markers):
+                                raise
+                            last_error = exc
+                    if last_error is not None:
+                        raise last_error
                     for _ in range(40):
                         if self._backend_is_loaded(backend):
                             break
@@ -343,6 +403,27 @@ class LocalModelManager:
                 process.kill()
                 process.wait(timeout=5)
             self._ollama_process = None
+
+    def unload_model(self) -> None:
+        with self._lock:
+            backend = self._selected_backend
+            if backend is None:
+                return
+            if backend.provider == "lmstudio":
+                try:
+                    _run_lms("unload", "--all", timeout=30)
+                except ModelUnavailable:
+                    pass
+            elif backend.provider == "ollama":
+                executable = shutil.which("ollama")
+                if executable and self._backend_is_loaded(backend):
+                    subprocess.run(
+                        [executable, "stop", backend.model],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
 
     def release(self) -> None:
         errors: list[str] = []
@@ -428,7 +509,11 @@ def release_local_model() -> None:
     _LOCAL_MODELS.release()
 
 
-def split_text(text: str, max_chars: int = 4500) -> list[str]:
+def unload_local_model() -> None:
+    _LOCAL_MODELS.unload_model()
+
+
+def split_text(text: str, max_chars: int = 3000) -> list[str]:
     chunks: list[str] = []
     current = ""
     for para in text.split("\n\n"):
